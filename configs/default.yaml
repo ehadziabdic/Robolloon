@@ -1,0 +1,85 @@
+project:
+  name: robolloon
+  stage: 1
+
+frame:
+  width: 640
+  height: 480
+  fov_deg: 60
+  fps_floor: 20
+  fps_target: 30
+
+# Three views are modelled. One, two or three may be enabled at once.
+# external is the default until the camera study in docs/07 decides otherwise.
+views:
+  external:
+    enabled: true
+    kind: fixed
+    width: 640
+    height: 480
+    fov_deg: 55
+    position: [-1.40, -0.10, 0.55]
+    look_at: [1.00, 0.00, 0.45]
+  mast:
+    enabled: true
+    kind: fixed
+    width: 640
+    height: 480
+    fov_deg: 75
+    position: [-0.35, 0.00, 0.90]
+    look_at: [1.00, 0.00, 0.45]
+  tcp:
+    enabled: true
+    kind: tcp
+    width: 640
+    height: 480
+    fov_deg: 70
+    offset: [0.03, 0.02, 0.00]
+
+fusion:
+  mode: auto            # single | stereo | auto
+  primary_view: external
+  min_baseline_deg: 2.0
+  plane_x: 1.0
+  range_mode: auto      # auto | radius | plane
+
+gimbal:
+  base: [0.0, 0.0, 0.25]
+  L1: 0.20
+  L2: 0.12
+  pan_limit_deg: 90
+  pitch_limit_deg: 45
+  max_rate_deg_s: 60
+
+detector:
+  mode: hsv
+  model: yolo26n.pt
+  conf_enter: 0.55
+  conf_stay: 0.35
+  iou: 0.5
+  imgsz: 640
+  nms: true
+  rect: false
+
+tracking:
+  window: 10
+  enter: 5
+  exit: 3
+  dwell_s: 0.4
+  alpha: 0.5
+  beta: 0.15
+  max_coast: 5
+
+safety:
+  watchdog_ms: 500
+  safe_cone_deg: 55
+  arming_ms: 700
+  arming_error_deg: 2.0
+  pop_dwell_s: 0.5
+
+sim:
+  scene_id: 0
+  seed: 7
+  balloons: 3
+  seconds: 20
+  balloon_radius: 0.06

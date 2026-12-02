@@ -1,0 +1,382 @@
+"""Typed configuration and validation.
+
+The YAML file is the single source of truth for geometry, camera views,
+detector settings, tracking, safety and simulation. Every value that changes a
+result is validated here and recorded next to a run, so a report can be
+reproduced from the config snapshot plus the seed.
+"""
+
+from __future__ import annotations
+
+import pathlib
+from dataclasses import asdict, dataclass
+from typing import Any
+
+import yaml
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+DEFAULT_PATH = ROOT / "configs" / "default.yaml"
+
+
+class ConfigError(ValueError):
+    """Raised when the configuration is missing or inconsistent."""
+
+
+def _section(raw: dict, name: str) -> dict:
+    value = raw.get(name)
+    if not isinstance(value, dict):
+        raise ConfigError(f"section {name!r} is missing or not a mapping")
+    return value
+
+
+def _num(value: Any, name: str) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be a number") from exc
+
+
+def _int(value: Any, name: str) -> int:
+    number = _num(value, name)
+    if int(number) != number:
+        raise ConfigError(f"{name} must be an integer")
+    return int(number)
+
+
+def _vec3(value: Any, name: str) -> tuple[float, float, float]:
+    if not isinstance(value, (list, tuple)) or len(value) != 3:
+        raise ConfigError(f"{name} must be a list of three numbers")
+    return tuple(_num(v, name) for v in value)  # type: ignore[return-value]
+
+
+@dataclass(frozen=True)
+class FrameCfg:
+    width: int
+    height: int
+    fov_deg: float
+    fps_floor: float
+    fps_target: float
+
+
+@dataclass(frozen=True)
+class ViewCfg:
+    name: str
+    enabled: bool
+    kind: str
+    width: int
+    height: int
+    fov_deg: float
+    position: tuple[float, float, float] | None = None
+    look_at: tuple[float, float, float] | None = None
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class FusionCfg:
+    mode: str
+    primary_view: str
+    min_baseline_deg: float
+    plane_x: float
+    range_mode: str
+
+
+@dataclass(frozen=True)
+class GimbalCfg:
+    base: tuple[float, float, float]
+    L1: float
+    L2: float
+    pan_limit_deg: float
+    pitch_limit_deg: float
+    max_rate_deg_s: float
+
+
+@dataclass(frozen=True)
+class DetectorCfg:
+    mode: str
+    model: str
+    conf_enter: float
+    conf_stay: float
+    iou: float
+    imgsz: int
+    nms: bool
+    rect: bool
+
+
+@dataclass(frozen=True)
+class TrackingCfg:
+    window: int
+    enter: int
+    exit: int
+    dwell_s: float
+    alpha: float
+    beta: float
+    max_coast: int
+
+
+@dataclass(frozen=True)
+class SafetyCfg:
+    watchdog_ms: int
+    safe_cone_deg: float
+    arming_ms: float
+    arming_error_deg: float
+    pop_dwell_s: float
+
+
+@dataclass(frozen=True)
+class SimCfg:
+    scene_id: int
+    seed: int
+    balloons: int
+    seconds: float
+    balloon_radius: float
+
+
+@dataclass(frozen=True)
+class Config:
+    project: dict
+    frame: FrameCfg
+    views: dict[str, ViewCfg]
+    fusion: FusionCfg
+    gimbal: GimbalCfg
+    detector: DetectorCfg
+    tracking: TrackingCfg
+    safety: SafetyCfg
+    sim: SimCfg
+    source: str = "<memory>"
+
+    def view(self, name: str) -> ViewCfg:
+        try:
+            return self.views[name]
+        except KeyError as exc:
+            raise ConfigError(f"unknown camera view {name!r}") from exc
+
+    def enabled_views(self) -> list[str]:
+        return [name for name, view in self.views.items() if view.enabled]
+
+    def primary_view(self) -> str:
+        return self.fusion.primary_view
+
+    def to_dict(self) -> dict:
+        out = {key: asdict(value) for key, value in {
+            "frame": self.frame,
+            "fusion": self.fusion,
+            "gimbal": self.gimbal,
+            "detector": self.detector,
+            "tracking": self.tracking,
+            "safety": self.safety,
+            "sim": self.sim,
+        }.items()}
+        out["project"] = dict(self.project)
+        out["views"] = {name: asdict(view) for name, view in self.views.items()}
+        out["source"] = self.source
+        return out
+
+
+def _parse_views(raw: dict) -> dict[str, ViewCfg]:
+    views: dict[str, ViewCfg] = {}
+    for name, body in raw.items():
+        if not isinstance(body, dict):
+            raise ConfigError(f"view {name!r} must be a mapping")
+        kind = str(body.get("kind", "fixed"))
+        if kind not in {"fixed", "tcp"}:
+            raise ConfigError(f"view {name!r} has unknown kind {kind!r}")
+        width = _int(body.get("width", 640), f"{name}.width")
+        height = _int(body.get("height", 480), f"{name}.height")
+        fov = _num(body.get("fov_deg", 60.0), f"{name}.fov_deg")
+        if width <= 0 or height <= 0:
+            raise ConfigError(f"view {name!r} has a non-positive size")
+        if not 5.0 <= fov <= 170.0:
+            raise ConfigError(f"view {name!r} has an implausible fov")
+        position = body.get("position")
+        look_at = body.get("look_at")
+        if kind == "fixed":
+            if position is None or look_at is None:
+                raise ConfigError(f"fixed view {name!r} needs position and look_at")
+            position = _vec3(position, f"{name}.position")
+            look_at = _vec3(look_at, f"{name}.look_at")
+        else:
+            position = None if position is None else _vec3(position, f"{name}.position")
+            look_at = None if look_at is None else _vec3(look_at, f"{name}.look_at")
+        views[name] = ViewCfg(
+            name=name,
+            enabled=bool(body.get("enabled", True)),
+            kind=kind,
+            width=width,
+            height=height,
+            fov_deg=fov,
+            position=position,
+            look_at=look_at,
+            offset=_vec3(body.get("offset", [0.0, 0.0, 0.0]), f"{name}.offset"),
+        )
+    if not views:
+        raise ConfigError("at least one camera view is required")
+    if not any(view.enabled for view in views.values()):
+        raise ConfigError("at least one camera view must be enabled")
+    return views
+
+
+def validate(raw: dict) -> dict:
+    """Validate the raw mapping and return it unchanged on success."""
+    if not isinstance(raw, dict):
+        raise ConfigError("configuration must be a mapping")
+
+    frame = _section(raw, "frame")
+    if _int(frame.get("width"), "frame.width") <= 0 or _int(frame.get("height"), "frame.height") <= 0:
+        raise ConfigError("frame size must be positive")
+    _num(frame.get("fov_deg"), "frame.fov_deg")
+    if _num(frame.get("fps_floor"), "frame.fps_floor") <= 0:
+        raise ConfigError("frame.fps_floor must be positive")
+
+    detector = _section(raw, "detector")
+    conf_enter = _num(detector.get("conf_enter"), "detector.conf_enter")
+    conf_stay = _num(detector.get("conf_stay"), "detector.conf_stay")
+    if not 0.0 < conf_enter <= 1.0 or not 0.0 <= conf_stay <= 1.0:
+        raise ConfigError("detector confidence must lie in (0, 1]")
+    if conf_stay > conf_enter:
+        raise ConfigError("detector.conf_stay must be <= detector.conf_enter")
+    iou = _num(detector.get("iou"), "detector.iou")
+    if not 0.0 < iou <= 1.0:
+        raise ConfigError("detector.iou must lie in (0, 1]")
+    if _int(detector.get("imgsz"), "detector.imgsz") <= 0:
+        raise ConfigError("detector.imgsz must be positive")
+
+    tracking = _section(raw, "tracking")
+    window = _int(tracking.get("window"), "tracking.window")
+    enter = _int(tracking.get("enter"), "tracking.enter")
+    leave = _int(tracking.get("exit"), "tracking.exit")
+    if window <= 0 or not 0 <= leave <= enter <= window:
+        raise ConfigError("tracking needs 0 <= exit <= enter <= window")
+    for key in ("alpha", "beta"):
+        value = _num(tracking.get(key), f"tracking.{key}")
+        if not 0.0 <= value <= 1.0:
+            raise ConfigError(f"tracking.{key} must lie in [0, 1]")
+    if _num(tracking.get("dwell_s"), "tracking.dwell_s") < 0:
+        raise ConfigError("tracking.dwell_s must be non-negative")
+
+    safety = _section(raw, "safety")
+    if _int(safety.get("watchdog_ms"), "safety.watchdog_ms") <= 0:
+        raise ConfigError("safety.watchdog_ms must be positive")
+    if _int(safety.get("safe_cone_deg"), "safety.safe_cone_deg") <= 0:
+        raise ConfigError("safety.safe_cone_deg must be positive")
+
+    gimbal = _section(raw, "gimbal")
+    if _num(gimbal.get("L1"), "gimbal.L1") <= 0:
+        raise ConfigError("gimbal.L1 must be positive")
+    if _num(gimbal.get("L2"), "gimbal.L2") < 0:
+        raise ConfigError("gimbal.L2 must be non-negative")
+    if _num(gimbal.get("pan_limit_deg"), "gimbal.pan_limit_deg") <= 0:
+        raise ConfigError("gimbal.pan_limit_deg must be positive")
+    if _num(gimbal.get("pitch_limit_deg"), "gimbal.pitch_limit_deg") <= 0:
+        raise ConfigError("gimbal.pitch_limit_deg must be positive")
+
+    fusion = _section(raw, "fusion")
+    if str(fusion.get("mode", "auto")) not in {"single", "stereo", "auto"}:
+        raise ConfigError("fusion.mode must be single, stereo or auto")
+    if str(fusion.get("range_mode", "auto")) not in {"auto", "radius", "plane"}:
+        raise ConfigError("fusion.range_mode must be auto, radius or plane")
+    if _num(fusion.get("plane_x"), "fusion.plane_x") <= 0:
+        raise ConfigError("fusion.plane_x must be positive")
+    if _num(fusion.get("min_baseline_deg"), "fusion.min_baseline_deg") <= 0:
+        raise ConfigError("fusion.min_baseline_deg must be positive")
+
+    views = _parse_views(_section(raw, "views"))
+    primary = str(fusion.get("primary_view", "external"))
+    if primary not in views:
+        raise ConfigError(f"fusion.primary_view {primary!r} is not a configured view")
+
+    sim = _section(raw, "sim")
+    if _int(sim.get("balloons"), "sim.balloons") < 1:
+        raise ConfigError("sim.balloons must be at least 1")
+    if _num(sim.get("balloon_radius"), "sim.balloon_radius") <= 0:
+        raise ConfigError("sim.balloon_radius must be positive")
+    return raw
+
+
+def from_dict(raw: dict, source: str = "<memory>") -> Config:
+    raw = validate(raw)
+
+    frame = raw["frame"]
+    fusion = raw["fusion"]
+    gimbal = raw["gimbal"]
+    detector = raw["detector"]
+    tracking = raw["tracking"]
+    safety = raw["safety"]
+    sim = raw["sim"]
+
+    return Config(
+        project=dict(raw.get("project", {})),
+        frame=FrameCfg(
+            width=_int(frame["width"], "frame.width"),
+            height=_int(frame["height"], "frame.height"),
+            fov_deg=_num(frame["fov_deg"], "frame.fov_deg"),
+            fps_floor=_num(frame["fps_floor"], "frame.fps_floor"),
+            fps_target=_num(frame.get("fps_target", 30), "frame.fps_target"),
+        ),
+        views=_parse_views(raw["views"]),
+        fusion=FusionCfg(
+            mode=str(fusion.get("mode", "auto")),
+            primary_view=str(fusion.get("primary_view", "external")),
+            min_baseline_deg=_num(fusion["min_baseline_deg"], "fusion.min_baseline_deg"),
+            plane_x=_num(fusion["plane_x"], "fusion.plane_x"),
+            range_mode=str(fusion.get("range_mode", "auto")),
+        ),
+        gimbal=GimbalCfg(
+            base=_vec3(gimbal.get("base", [0, 0, 0]), "gimbal.base"),
+            L1=_num(gimbal["L1"], "gimbal.L1"),
+            L2=_num(gimbal["L2"], "gimbal.L2"),
+            pan_limit_deg=_num(gimbal["pan_limit_deg"], "gimbal.pan_limit_deg"),
+            pitch_limit_deg=_num(gimbal["pitch_limit_deg"], "gimbal.pitch_limit_deg"),
+            max_rate_deg_s=_num(gimbal.get("max_rate_deg_s", 60), "gimbal.max_rate_deg_s"),
+        ),
+        detector=DetectorCfg(
+            mode=str(detector.get("mode", "hsv")),
+            model=str(detector.get("model", "yolo26n.pt")),
+            conf_enter=_num(detector["conf_enter"], "detector.conf_enter"),
+            conf_stay=_num(detector["conf_stay"], "detector.conf_stay"),
+            iou=_num(detector["iou"], "detector.iou"),
+            imgsz=_int(detector["imgsz"], "detector.imgsz"),
+            nms=bool(detector.get("nms", True)),
+            rect=bool(detector.get("rect", False)),
+        ),
+        tracking=TrackingCfg(
+            window=_int(tracking["window"], "tracking.window"),
+            enter=_int(tracking["enter"], "tracking.enter"),
+            exit=_int(tracking["exit"], "tracking.exit"),
+            dwell_s=_num(tracking["dwell_s"], "tracking.dwell_s"),
+            alpha=_num(tracking["alpha"], "tracking.alpha"),
+            beta=_num(tracking["beta"], "tracking.beta"),
+            max_coast=_int(tracking.get("max_coast", 5), "tracking.max_coast"),
+        ),
+        safety=SafetyCfg(
+            watchdog_ms=_int(safety["watchdog_ms"], "safety.watchdog_ms"),
+            safe_cone_deg=_num(safety["safe_cone_deg"], "safety.safe_cone_deg"),
+            arming_ms=_num(safety.get("arming_ms", 700), "safety.arming_ms"),
+            arming_error_deg=_num(safety.get("arming_error_deg", 2.0), "safety.arming_error_deg"),
+            pop_dwell_s=_num(safety.get("pop_dwell_s", 0.5), "safety.pop_dwell_s"),
+        ),
+        sim=SimCfg(
+            scene_id=_int(sim.get("scene_id", 0), "sim.scene_id"),
+            seed=_int(sim.get("seed", 7), "sim.seed"),
+            balloons=_int(sim["balloons"], "sim.balloons"),
+            seconds=_num(sim.get("seconds", 20), "sim.seconds"),
+            balloon_radius=_num(sim["balloon_radius"], "sim.balloon_radius"),
+        ),
+        source=source,
+    )
+
+
+def load(path: str | pathlib.Path = DEFAULT_PATH) -> Config:
+    path = pathlib.Path(path)
+    if not path.is_file():
+        raise ConfigError(f"configuration file not found: {path}")
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            raw = yaml.safe_load(handle)
+    except yaml.YAMLError as exc:
+        raise ConfigError(f"invalid YAML in {path}: {exc}") from exc
+    return from_dict(raw or {}, source=str(path))
+
+
+def snapshot(cfg: Config) -> dict:
+    """Return a JSON-serialisable snapshot for run records."""
+    return cfg.to_dict()
