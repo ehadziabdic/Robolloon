@@ -95,6 +95,21 @@ class CoppeliaCfg:
     show_laser: bool
     sensor_size_m: float
     use_scene_sensors: bool
+    adopt_scene_balloons: bool
+    physics_engine: str
+    punch_mps: float
+    drag_tau_s: float
+    gravity_mps2: float
+    punch_every_s: float
+    net_mass_g: float
+    drag_cd: float
+    flutter_hz: float
+    flutter_amp: float
+    vt_fall_mps: float
+    punch_dir_deg: float
+    punch_plane: str
+    punch_at_s: float
+    case_name: str
 
 
 @dataclass(frozen=True)
@@ -321,6 +336,28 @@ def validate(raw: dict) -> dict:
         raise ConfigError("coppelia.sensor_size_m must be positive")
     if not isinstance(coppelia.get("use_scene_sensors", True), bool):
         raise ConfigError("coppelia.use_scene_sensors must be true or false")
+    if str(coppelia.get("physics_engine", "bullet283")) not in {
+        "bullet278", "bullet283", "ode", "vortex", "newton", "mujoco"
+    }:
+        raise ConfigError("coppelia.physics_engine must be a known engine name")
+    if _num(coppelia.get("drag_tau_s", 1.2), "coppelia.drag_tau_s") <= 0:
+        raise ConfigError("coppelia.drag_tau_s must be positive")
+    if _num(coppelia.get("punch_every_s", 4.0), "coppelia.punch_every_s") <= 0:
+        raise ConfigError("coppelia.punch_every_s must be positive")
+    if _num(coppelia.get("drag_cd", 0.50), "coppelia.drag_cd") <= 0:
+        raise ConfigError("coppelia.drag_cd must be positive")
+    if _num(coppelia.get("flutter_hz", 0.35), "coppelia.flutter_hz") < 0:
+        raise ConfigError("coppelia.flutter_hz must be non-negative")
+    if _num(coppelia.get("flutter_amp", 0.08), "coppelia.flutter_amp") < 0:
+        raise ConfigError("coppelia.flutter_amp must be non-negative")
+    if _num(coppelia.get("vt_fall_mps", 0.07), "coppelia.vt_fall_mps") < 0:
+        raise ConfigError("coppelia.vt_fall_mps must be non-negative")
+    if str(coppelia.get("punch_plane", "forward")) not in {"forward", "side"}:
+        raise ConfigError("coppelia.punch_plane must be forward or side")
+    if str(coppelia.get("case_name", "static")) not in {
+        "static", "slow", "normal", "fast", "fastest", "punch"
+    }:
+        raise ConfigError("coppelia.case_name must be static/slow/normal/fast/fastest/punch")
 
     sim = _section(raw, "sim")
     if _int(sim.get("balloons"), "sim.balloons") < 1:
@@ -368,7 +405,7 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
             L2=_num(gimbal["L2"], "gimbal.L2"),
             pan_limit_deg=_num(gimbal["pan_limit_deg"], "gimbal.pan_limit_deg"),
             pitch_limit_deg=_num(gimbal["pitch_limit_deg"], "gimbal.pitch_limit_deg"),
-            max_rate_deg_s=_num(gimbal.get("max_rate_deg_s", 60), "gimbal.max_rate_deg_s"),
+            max_rate_deg_s=_num(gimbal.get("max_rate_deg_s", 240), "gimbal.max_rate_deg_s"),
         ),
         detector=DetectorCfg(
             mode=str(detector.get("mode", "hsv")),
@@ -414,6 +451,21 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
             show_laser=bool(coppelia.get("show_laser", True)),
             sensor_size_m=_num(coppelia.get("sensor_size_m", 0.08), "coppelia.sensor_size_m"),
             use_scene_sensors=bool(coppelia.get("use_scene_sensors", True)),
+            adopt_scene_balloons=bool(coppelia.get("adopt_scene_balloons", True)),
+            physics_engine=str(coppelia.get("physics_engine", "bullet283")),
+            punch_mps=_num(coppelia.get("punch_mps", 0.0), "coppelia.punch_mps"),
+            drag_tau_s=_num(coppelia.get("drag_tau_s", 1.2), "coppelia.drag_tau_s"),
+            gravity_mps2=_num(coppelia.get("gravity_mps2", 0.0), "coppelia.gravity_mps2"),
+            punch_every_s=_num(coppelia.get("punch_every_s", 4.0), "coppelia.punch_every_s"),
+            net_mass_g=_num(coppelia.get("net_mass_g", 1.0), "coppelia.net_mass_g"),
+            drag_cd=_num(coppelia.get("drag_cd", 0.50), "coppelia.drag_cd"),
+            flutter_hz=_num(coppelia.get("flutter_hz", 0.35), "coppelia.flutter_hz"),
+            flutter_amp=_num(coppelia.get("flutter_amp", 0.08), "coppelia.flutter_amp"),
+            vt_fall_mps=_num(coppelia.get("vt_fall_mps", 0.07), "coppelia.vt_fall_mps"),
+            punch_dir_deg=_num(coppelia.get("punch_dir_deg", 0.0), "coppelia.punch_dir_deg"),
+            punch_plane=str(coppelia.get("punch_plane", "forward")),
+            punch_at_s=_num(coppelia.get("punch_at_s", 0.5), "coppelia.punch_at_s"),
+            case_name=str(coppelia.get("case_name", "static")),
         ),
         source=source,
     )
