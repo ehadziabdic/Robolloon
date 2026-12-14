@@ -1,137 +1,112 @@
-# Balloon robot: CoppeliaSim + Python
+# Robolloon
 
-Program koristi sliku kamere za detekciju crvenih balona, racuna uglove dva
-zgloba, prikazuje virtualni laserski zrak i simulira nestajanje pogodjenog
-balona. Nije upravljacki program za fizicki laser.
+Camera-guided balloon detection, tracking and laser pointing. Simulation first,
+hardware later. The simulator is CoppeliaSim, driven from Python over the ZMQ
+remote API. ROS 2 is a later transport choice for the physical stage, not the
+current simulation stack.
 
-## Pokretanje na Windowsu
+## Run the robot
 
-1. Raspakuj ZIP u jedan folder.
-2. U CoppeliaSimu otvori svoju scenu `balloon_robot.ttt`, sacuvaj je i pritisni
-   **Stop**. Ostavi CoppeliaSim otvoren. Python sam pokrece simulaciju.
-3. U raspakovanom folderu otvori terminal: klikni adresnu traku File Explorera,
-   upisi `cmd`, pa Enter.
-4. Jednom instaliraj biblioteke:
+1. Install CoppeliaSim Edu (already installed on this machine at
+   `C:\Program Files\CoppeliaRobotics\CoppeliaSimEdu`).
+2. Start CoppeliaSim and open `environment/robolloon_scene.ttt`. The ZMQ add-on must be enabled (it is by default on this machine).
+3. Run from this folder while CoppeliaSim is open:
 
-```bat
-py -m pip install -r requirements.txt
+```powershell
+python -m robolloon.run --seconds 10 --views external --fusion auto --log data/runs/run.csv
 ```
 
-5. Pokreni:
+The pipeline connects to the open simulator, runs and writes a CSV per frame in
+`data/runs/`. Add `--launch` only if you want Python to start CoppeliaSim for
+you; the stable path is to open it yourself.
 
-```bat
-py balloon_robot.py
+## Test the cameras
+
+Open `notebooks/00_camera_test.ipynb` and run the cells in order. It starts with
+one setup and one scene, then can run all six setups (A to F). The measuring
+cells read the CSVs with pandas, print the table, apply the rule and plot.
+
+Rule: a setup wins only if it is at least 20 percent better in RMS pointing
+error or pop rate, while time to lock and frame cost get no more than 20 percent
+worse. Ties go to the simpler setup. Depth measurement is reported beside it.
+
+Change geometry, detector or timing in `environment/config.yaml`, restart the
+kernel, and rerun from the top.
+
+## Depth camera readiness
+
+Every view has a `depth_enabled` flag and the fusion stage has a depth range
+step. With a depth camera: set `depth_enabled: true` on a view and
+`fusion.range_mode: depth`; the pipeline reads metres from the sensor, takes the
+median depth inside the detection box, adds the balloon radius to reach the
+centre, and logs `range_m`, `range_source` and `gt_range_m`. With no depth
+camera the normal (RGB-only) path is unchanged: stereo, apparent radius, plane.
+
+## Layout
+
+```text
+robolloon/          the pipeline, plain module names
+├── coppelia.py     ZMQ adapter: images, depth, joints, truth, balloon motion
+├── config.py       typed settings from environment/config.yaml
+├── kinematics.py   transforms, FK, IK, Jacobian, projection, triangulation
+├── cameras.py      three views, association, fusion, range sources
+├── scene.py        synthetic renderer and balloon scenes
+├── capture.py      synthetic, video, image folder and webcam sources
+├── detect.py       HSV baseline + optional Ultralytics adapter
+├── track.py        stability filter, tracker, scan policy
+├── gimbal.py       aim, rate limit, joint limits
+├── laser.py        virtual beam, spot detection, pop dwell
+├── safety.py       interlock, arming timer, watchdog
+├── logging.py      CSV rows and run metadata
+├── evaluate.py     metrics, distance error, camera decision rule
+├── run.py          end-to-end loop and CLI
+environment/config.yaml       every tunable
+notebooks/00_camera_test.ipynb   the camera test
+environment/robolloon_scene.ttt   baked-in scene: 3 vision sensors + laser
+data/runs/                    logs and results (generated)
 ```
 
-Ako komanda `py` ne postoji, koristi `python` umjesto `py` u obje komande.
-Potreban je Python 3.10 ili noviji i CoppeliaSim s ukljucenim **ZMQ remote API**
-dodatkom. Default port je 23000; drugi port mozes zadati sa `--port`.
+## Install
 
-Nista ne lijepis u CoppeliaSimov editor skripti. Python radi kao zaseban program.
-
-## Kontrole
-
-- **Space**: pauza/nastavak, dok je OpenCV prozor aktivan.
-- **R**: vrati balone i uglove na nulu, pa ponovi pokusaj.
-- **Q / Esc / zatvaranje OpenCV prozora**: zavrsi program i vrati scenu.
-- **Ctrl+C** u terminalu: prekini i pokusaj vratiti scenu.
-
-Zeleni krug oznacava detekciju, zuti krug odabranu metu, a plavi kriz mjesto
-presjeka trenutnog laserskog pravca s poznatom ravni balona. Crvena linija se
-prikazuje u glavnom 3D prikazu CoppeliaSima. Nakon treceg pogotka program ostaje
-otvoren: koristi R za novu rundu ili Q za izlaz.
-
-## Potrebna scena
-
-Ne kreira se nova scena niti se mijenjaju nazivi ili hijerarhija. Koristi se
-postojeca korisnikova scena i ovi tacni objekti:
-
-| Objekat | Roditelj |
-|---|---|
-| `base` | World |
-| `pan` | `base` |
-| `holder` | `pan` |
-| `tilt` | `holder` |
-| `laserBody` | `tilt` |
-| `laserTip` | `laserBody` |
-| `visionSensor` | World |
-| `balloon1`, `balloon2`, `balloon3` | World |
-
-Oba zgloba su **Kinematic**. Pri uglovima zglobova nula, vrijednosti relativno
-prema World su:
-
-| Objekat | Pozicija [m] | Alpha, Beta, Gamma [deg] |
-|---|---|---|
-| `base` | 0, 0, 0.025 | 0, 0, 0 |
-| `pan` | 0, 0, 0.05 | 0, 0, 0 |
-| `holder` | 0, 0, 0.125 | 0, 0, 0 |
-| `tilt` | 0, 0, 0.20 | 90, 0, 0 |
-| `laserBody` | 0.10, 0, 0.20 | 0, 0, 0 |
-| `laserTip` | 0.20, 0, 0.20 | 0, 90, 0 |
-| `visionSensor` | -0.30, 0, 0.40 | 90, 90, 0 |
-| `balloon1` | 1.00, -0.25, 0.30 | bilo koja |
-| `balloon2` | 1.00, 0.00, 0.45 | bilo koja |
-| `balloon3` | 1.00, 0.25, 0.60 | bilo koja |
-
-Ekvivalentni Eulerovi uglovi kamere su u redu: program cita njenu stvarnu matricu.
-Baloni su jarkocrvene sfere precnika 0.12 m; nisu dinamicni niti respondable.
-`holder` ima dimenzije 0.06 x 0.06 x 0.15 m.
-Kamera je perspektivna, 640 x 480, perspektivni ugao 60 deg, near/far 0.01/5 m,
-RGB ukljucen i External input iskljucen. Explicit handling moze ostati iskljucen:
-program prije citanja slike dodatno osvjezi senzor.
-
-## Princip rada i ogranicenja
-
-- Detektor koristi HSV segmentaciju crvene boje, morfologiju i centre kontura.
-- Odabire najljeviju vidljivu metu i prati njen centar kroz naredne slike.
-- Poznata je ravan **X = 1 m** u kojoj se nalaze centri svih balona. Piksel se
-  pretvara u 3D zrak iz kamere; presjek tog zraka i ravni daje procijenjenu metu.
-- Ako promijenis X svih centara, pokreni npr. `py balloon_robot.py --plane-x 1.5`.
-  Baloni razlicitih dubina zahtijevaju procjenu dubine i nisu pokriveni ovom verzijom.
-- Inverzna kinematika vazi za pan/tilt raspored iz blueprinta; program provjerava
-  ose i koristi stvarne nulte transformacije robota.
-- Zglobovi se pomjeraju ogranicenom brzinom 35 deg/s. Ovo je kinematicki demo:
-  ne simulira moment, masu, zazor i dinamiku pravih servomotora.
-- Tek nakon ciljanja poseban evaluator cita transformacije i dimenzije balona
-  i provjerava presjek zraka s njihovim sfernim/ellipsoidnim geometrijama.
-  Te informacije ne ulaze u detektor, izbor mete ili racunanje uglova.
-- Pogodjeni balon privremeno se pomjera ispod poda. Na R i pri urednom izlazu
-  vracaju se baloni; pri izlazu se vracaju i prvobitni uglovi zglobova.
-- Evaluator je namijenjen ovim nepreklopljenim sferama, bez prepreka izmedju
-  robota i balona. Ne provjerava zaklanjanje zraka drugim predmetima.
-- Ako silom ugasis Python ili izgubi se veza, pritisni Stop i po potrebi ponovo
-  otvori ranije sacuvanu scenu. Program ne sprema scenu na disk.
-
-## Ako nesto ne radi
-
-| Poruka / simptom | Provjera |
-|---|---|
-| Nema odgovora iz CoppeliaSima | CoppeliaSim je otvoren, ZMQ remote API dodatak aktivan, port 23000. |
-| Prvo pritisni STOP | Zaustavi simulaciju u CoppeliaSimu prije pokretanja Pythona. |
-| Nedostaje objekat | Provjeri velika/mala slova i roditelje u hijerarhiji. |
-| Ose odstupaju od blueprinta | Provjeri nulte uglove, tilt Alpha=90 i laserTip Beta=90 u World okviru. |
-| Nema crvenih balona | Provjeri RGB, boju, osvjetljenje i pogled kamere. |
-| Ponavljani promasaji | Provjeri X centara balona, geometriju i orijentaciju laserTipa. |
-| OpenCV nema GUI podrsku | Instaliraj `opencv-python`, a ne samo `opencv-python-headless`. |
-
-## Provjera ovog paketa
-
-Automatski testovi pokrivaju male crvene mete s tamnim natpisima, geometriju
-projekcije, ciljanje iz rotiranog koordinatnog sistema i simulirani ciklus
-detekcija -> pomjeranje -> presjek -> pogodak za sva tri balona. Pri izradi je
-dodatno provjerena detekcija sva tri balona na korisnikovoj prilozenoj slici.
-Automatski testovi koriste simulirani API i sintetske slike; paket nije pokrenut
-u korisnikovom stvarnom CoppeliaSimu.
-
-Za pokretanje testova iz ovog foldera:
-
-```bat
-py -m unittest -v test_balloon_robot.py
+```powershell
+python -m pip install -r requirements.txt
 ```
 
-## Sluzbena dokumentacija
+## Universal detection and Arduino-ready control
 
-- https://manual.coppeliarobotics.com/en/zmqRemoteApiOverview.htm
-- https://github.com/CoppeliaRobotics/zmqRemoteApi/blob/master/clients/python/opencv.py
-- https://manual.coppeliarobotics.com/en/eulerAngles.htm
-- https://manual.coppeliarobotics.com/en/visionSensorPropertiesDialog.htm
+Normal RGB camera and 3D depth camera are both supported. Depth is optional:
+stereo, then depth, then apparent radius, then the known plane. All code that
+touches hardware goes through one small interface: camera frames in, yaw and
+pitch out, laser pin, LED and buzzer out, hardware switch and link liveness in.
+Sim-only CoppeliaSim truth (`ground_truth`) and spot drawing (`effects`) are
+injected explicitly and never feed control; control uses the detection and the
+fused 3D point. That is the seam the physical robot reuses unchanged.
+
+### Balloons with ML
+
+COCO-pretrained YOLO has no balloon class (closest proxy is `sports ball`), so
+zero-shot YOLO is not reliable for balloons. The practical ML path is a
+fine-tuned single-class YOLO26n: render 1,500 to 3,000 CoppeliaSim images with
+automatic boxes from ground-truth projections, vary lighting, blur and
+background, train, then export ONNX. HSV remains the baseline and a same-day
+fallback. YOLOE open-vocabulary detection with the prompt "red balloon" is the
+no-training alternative to test first on your footage.
+
+### Arduino concept
+
+The host still runs vision, tracking and the safety gate. A small serial line
+protocol carries the commands: `A<yaw>,<pitch>` aim in degrees, `L0/L1` laser,
+`B0/B1` buzzer, `?` heartbeat with `!` reply, `S` state request. No port is
+opened until hardware. `robolloon/serial_protocol.py` formats and parses those
+lines; `robolloon/serial_gimbal.py` is the device that sends them. The board
+must clamp angles, check its own heartbeat watchdog, and turn the laser off on
+timeout, bad input, reset, or an open hardware switch. Run it as:
+
+```powershell
+python -m robolloon.run --backend hardware --port COM5 --camera 0 --seconds 10
+```
+
+## Safety
+
+Class 2 laser, 650 nm, at most 1 mW, fixed to the gimbal, fail-closed, hardware
+switch in series. Simulation only until you decide otherwise.
