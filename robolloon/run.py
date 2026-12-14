@@ -96,6 +96,12 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
     pop_tracker = laser.PopTracker(cfg.safety.pop_dwell_s)
     corrector = laser.SpotCorrector()
     scanner = track.ScanPolicy(geo.pan_limit, geo.pitch_limit)
+    # Shadow tracker for the next balloon ("second thread" of the pipeline):
+    # while the gimbal tracks the locked balloon, this tracker follows the
+    # best runner-up (least joint travel) every frame. On pop, the lock
+    # hands over instantly and the aim traverses at max slew to a target
+    # that is already internally locked — no search, no re-acquire delay.
+    next_tracker = track.Tracker.from_config(cfg)
     # Sticky identity whenever a TCP view participates (primary or fusion
     # partner). Fairness: identity is anchored in world space from the
     # primary detections only; fixed-only setups (A, B, D) never engage it.
@@ -128,9 +134,10 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             detections = {name: [] for name in views}
         else:
             detections = {name: detector(frames_by_view[name]) for name in views}
-        primary_detections = detections[primary]
+        active_primary = cameras.pick_primary(views, detections) or primary
+        primary_detections = detections[active_primary]
         truth_source = ground_truth if ground_truth is not None else source
-        boxes = truth_source.boxes(primary) if hasattr(truth_source, "boxes") else []
+        boxes = truth_source.boxes(active_primary) if hasattr(truth_source, "boxes") else []
         detection_matched = any(
             abs(detection.u - box["u"]) <= box["w"] / 2.0
             and abs(detection.v - box["v"]) <= box["h"] / 2.0
@@ -141,10 +148,11 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
 
         controller.q = np.array(gimbal_device.state(), dtype=float)
         prediction = tracker.predict(dt)
+        # Camera priority mast > external > tcp (active_primary above).
         if lock_id is not None:
-            # TCP only: sticky world-space identity from detections.
+            # Sticky world-space identity (TCP participating setups).
             kept = lock_id.filter(primary_detections, prediction,
-                                  rig=rig, geo=geo, q=controller.q, cfg=cfg, view=primary)
+                                  rig=rig, geo=geo, q=controller.q, cfg=cfg, view=active_primary)
             chosen = kept[0] if kept else None
         else:
             locked_anchor = tracker.position if tracker.alive else None
@@ -174,9 +182,9 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
         fused = None
         if chosen is not None:
             primary_obs = next(
-                (item for item in observations[primary]
+                (item for item in observations[active_primary]
                  if abs(item.u - chosen.u) < 1e-9 and abs(item.v - chosen.v) < 1e-9),
-                cameras.Observation.from_detection(primary, chosen),
+                cameras.Observation.from_detection(active_primary, chosen),
             )
             fused = cameras.estimate_target(
                 primary_obs, observations,
@@ -194,7 +202,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             tracker.miss(dt)
             target_point = None
             if tracker.position is not None:
-                pred_ray = rig.ray(primary, float(tracker.position[0]), float(tracker.position[1]),
+                pred_ray = rig.ray(active_primary, float(tracker.position[0]), float(tracker.position[1]),
                                    controller.q, geo)
                 hit_plane = kin.intersect_plane(pred_ray[0], pred_ray[1], cfg.fusion.plane_x)
                 if hit_plane is not None:
@@ -203,11 +211,47 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                     # logic sees the coasted aim instead of None/NaN.
                     fused = cameras.FusedTarget(
                         point=np.asarray(target_point, dtype=float),
-                        views=(primary,), residual=0.0, baseline_deg=0.0,
+                        views=(active_primary,), residual=0.0, baseline_deg=0.0,
                         range_source="coast",
                     )
         else:
             target_point = None
+
+        # Precompute the next balloon while locked on the current one: fuse
+        # every other primary detection (existing observations, no extra
+        # renders), pick the runner-up with least joint travel from here,
+        # and keep the shadow tracker on it. See next_tracker init.
+        next_det = None
+        next_fused = None
+        if chosen is not None and len(primary_detections) > 1:
+            best_travel = None
+            for cand in primary_detections:
+                if cand is chosen:
+                    continue
+                cand_obs = next(
+                    (item for item in observations[active_primary]
+                     if abs(item.u - cand.u) < 1e-9 and abs(item.v - cand.v) < 1e-9),
+                    None,
+                )
+                if cand_obs is None:
+                    continue
+                cand_fused = cameras.estimate_target(
+                    cand_obs, observations, rig, geo, controller.q, cfg,
+                    cfg.sim.balloon_radius,
+                )
+                if cand_fused is None:
+                    continue
+                travel = float(np.linalg.norm(
+                    np.asarray(kin.inverse(cand_fused.point, geo), dtype=float) - controller.q
+                ))
+                if best_travel is None or travel < best_travel:
+                    best_travel = travel
+                    next_det = cand
+                    next_fused = cand_fused
+        if next_det is not None:
+            next_tracker.update(next_det.u, next_det.v, dt)
+        else:
+            next_tracker.miss(dt)
 
         chosen_box = {
             "id": 0,
@@ -242,7 +286,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                 )
             else:
                 roi = None
-            spot = laser.detect_spot(frames_by_view[primary], roi=roi)
+            spot = laser.detect_spot(frames_by_view[active_primary], roi=roi)
             if spot is not None and chosen_box is not None:
                 spot_error = laser.spot_offset(spot, chosen_box)
                 if armed_previous:
@@ -250,7 +294,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
 
         if target_point is not None:
             aim_distance = float(np.linalg.norm(
-                fused.point - rig.pose(primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
+                fused.point - rig.pose(active_primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
             )) if fused is not None else 2.0
             controller.aim(target_point, dt, pixel_rate=pixel_rate, distance=aim_distance)
             scan_timer = 0.0
@@ -304,6 +348,11 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
         )
         if hasattr(gimbal_device, "set_laser"):
             gimbal_device.set_laser(bool(armed))
+        elif effects is not None and hasattr(effects, "set_laser"):
+            # Coppelia wires the visuals through effects (session) while the
+            # gimbal device is a thin joint driver; fire through effects so
+            # the beam actually turns on. Spot already goes through effects.
+            effects.set_laser(bool(armed))
         confirmed = bool(
             armed and spot is not None and fused is not None
             and pointing_deg == pointing_deg and pointing_deg <= 2.0
@@ -330,7 +379,22 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                     effects.pop(pop_id)
                 elif hit_source is not None and hasattr(hit_source, "pop"):
                     hit_source.pop(pop_id)
-                if lock_id is not None:
+                corrector.reset()
+                if next_det is not None and next_fused is not None and next_tracker.alive:
+                    # Instant handover: the precomputed next balloon becomes
+                    # the lock (shadow tracker state carries over), so the
+                    # next frame already traverses at max slew toward it.
+                    if lock_id is not None:
+                        lock_id.active = True
+                        lock_id.world_point = np.asarray(next_fused.point, dtype=float).copy()
+                        lock_id.anchor = np.array([float(next_det.u), float(next_det.v)])
+                        lock_id.misses = 0
+                    tracker.reset()
+                    tracker.position = next_tracker.position.copy()
+                    tracker.velocity = next_tracker.velocity.copy()
+                    tracker.coast = 0
+                    tracker.updates = next_tracker.updates
+                elif lock_id is not None:
                     lock_id.release()
                     tracker.reset()
         else:
@@ -341,7 +405,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             gt_yaw, gt_pitch = np.rad2deg(kin.inverse(target_box["center"], geo))
         else:
             gt_yaw, gt_pitch = (float("nan"), float("nan"))
-        camera_origin = rig.pose(primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
+        camera_origin = rig.pose(active_primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
         range_m = float(np.linalg.norm(fused.point - camera_origin)) if fused is not None else float("nan")
         gt_range_m = (
             float(np.linalg.norm(target_box["center"] - camera_origin))
@@ -351,7 +415,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
         row = {
             "frame_idx": frame_idx,
             "scene_id": scene_id,
-            "view": primary,
+            "view": active_primary,
             "fusion": cfg.fusion.mode,
             "t_monotonic_s": t0 - start,
             "t_sim_s": frame_idx * dt,

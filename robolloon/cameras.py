@@ -129,6 +129,17 @@ class FusedTarget:
     range_source: str
 
 
+CAMERA_PRIORITY = ("mast", "external", "tcp")
+
+
+def pick_primary(views: Sequence[str], detections: dict[str, list]) -> str | None:
+    """First priority view that actually sees a balloon. None if none see."""
+    for name in CAMERA_PRIORITY:
+        if name in views and detections.get(name):
+            return name
+    return None
+
+
 def _fixed_views(rig: CameraRig, primary: str, cfg) -> list[str]:
     if cfg.fusion.mode == "single":
         return []

@@ -20,8 +20,8 @@ views:
     width: 640
     height: 480
     fov_deg: 55
-    position: [-0.85, -0.55, 0.95]
-    look_at: [1.00, 0.00, 0.45]
+    position: [-0.60, -0.95, 0.95]
+    look_at: [0.65, 0.00, 0.38]
     depth_enabled: true
   mast:
     enabled: true
@@ -56,7 +56,7 @@ gimbal:
   L2: 0.20
   pan_limit_deg: 90
   pitch_limit_deg: 45
-  max_rate_deg_s: 60
+  max_rate_deg_s: 240
 
 detector:
   mode: hsv
@@ -102,3 +102,18 @@ coppelia:
   show_laser: true
   sensor_size_m: 0.08
   use_scene_sensors: true
+  adopt_scene_balloons: true
+  physics_engine: bullet283
+  punch_mps: 0.0
+  drag_tau_s: 1.2
+  gravity_mps2: 0.0
+  punch_every_s: 4.0
+  net_mass_g: 0.002
+  drag_cd: 0.50
+  flutter_hz: 0.35
+  flutter_amp: 0.08
+  vt_fall_mps: 0.07
+  punch_dir_deg: 0.0
+  punch_plane: side
+  punch_at_s: 0.5
+  case_name: static
