@@ -120,6 +120,20 @@ class GimbalCfg:
     pan_limit_deg: float
     pitch_limit_deg: float
     max_rate_deg_s: float
+    # Predictive aim + motion shaping (Phase 1/2 of the gimbal plan).
+    # Code defaults are off: lead_s = 0 and accel_deg_s2 = 0 reproduce the old
+    # deadbeat aim exactly. environment/config.yaml ships lead_s = 0.033
+    # (validated default) with shaping still off; see the A/B note there.
+    lead_s: float = 0.0
+    accel_deg_s2: float = 0.0
+    pos_gain_s: float = 25.0
+    deadband_deg: float = 0.1
+    jerk_deg_s3: float = 0.0
+    # Joint-rate feedforward from the world velocity (shaper only). Off by
+    # default: fastest-case A/B showed the noisy fused-point velocity feedforward
+    # fights the position term and worsens truth error; the pixel spot
+    # feedforward and the lead already carry the motion information.
+    joint_ff: bool = False
 
 
 @dataclass(frozen=True)
@@ -303,6 +317,19 @@ def validate(raw: dict) -> dict:
         raise ConfigError("gimbal.pan_limit_deg must be positive")
     if _num(gimbal.get("pitch_limit_deg"), "gimbal.pitch_limit_deg") <= 0:
         raise ConfigError("gimbal.pitch_limit_deg must be positive")
+    lead_s = _num(gimbal.get("lead_s", 0.0), "gimbal.lead_s")
+    if not 0.0 <= lead_s <= 0.15:
+        raise ConfigError("gimbal.lead_s must lie in [0, 0.15] seconds")
+    if _num(gimbal.get("accel_deg_s2", 0.0), "gimbal.accel_deg_s2") < 0:
+        raise ConfigError("gimbal.accel_deg_s2 must be non-negative (0 disables shaping)")
+    if _num(gimbal.get("pos_gain_s", 25.0), "gimbal.pos_gain_s") <= 0:
+        raise ConfigError("gimbal.pos_gain_s must be positive")
+    if _num(gimbal.get("deadband_deg", 0.1), "gimbal.deadband_deg") < 0:
+        raise ConfigError("gimbal.deadband_deg must be non-negative")
+    if _num(gimbal.get("jerk_deg_s3", 0.0), "gimbal.jerk_deg_s3") < 0:
+        raise ConfigError("gimbal.jerk_deg_s3 must be non-negative (0 disables jerk limiting)")
+    if not isinstance(gimbal.get("joint_ff", False), bool):
+        raise ConfigError("gimbal.joint_ff must be true or false")
 
     fusion = _section(raw, "fusion")
     if str(fusion.get("mode", "auto")) not in {"single", "stereo", "auto"}:
@@ -406,6 +433,12 @@ def from_dict(raw: dict, source: str = "<memory>") -> Config:
             pan_limit_deg=_num(gimbal["pan_limit_deg"], "gimbal.pan_limit_deg"),
             pitch_limit_deg=_num(gimbal["pitch_limit_deg"], "gimbal.pitch_limit_deg"),
             max_rate_deg_s=_num(gimbal.get("max_rate_deg_s", 240), "gimbal.max_rate_deg_s"),
+            lead_s=_num(gimbal.get("lead_s", 0.0), "gimbal.lead_s"),
+            accel_deg_s2=_num(gimbal.get("accel_deg_s2", 0.0), "gimbal.accel_deg_s2"),
+            pos_gain_s=_num(gimbal.get("pos_gain_s", 25.0), "gimbal.pos_gain_s"),
+            deadband_deg=_num(gimbal.get("deadband_deg", 0.1), "gimbal.deadband_deg"),
+            jerk_deg_s3=_num(gimbal.get("jerk_deg_s3", 0.0), "gimbal.jerk_deg_s3"),
+            joint_ff=bool(gimbal.get("joint_ff", False)),
         ),
         detector=DetectorCfg(
             mode=str(detector.get("mode", "hsv")),

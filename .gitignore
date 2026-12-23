@@ -104,3 +104,6 @@ data/dataset/
 # Jupyter
 .ipynb_checkpoints/
 
+
+# YOLOE text encoder download (notebooks/03)
+mobileclip2_b.ts

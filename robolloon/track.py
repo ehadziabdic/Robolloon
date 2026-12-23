@@ -127,6 +127,86 @@ class Tracker:
         return self.position is not None
 
 
+@dataclass
+class WorldTracker:
+    """Constant-velocity alpha-beta filter on a fused 3D point.
+
+    Same gains as the pixel ``Tracker`` but in world space (metres), because
+    the aim and the pointing gate work on the fused point. ``predict(lead_s)``
+    extrapolates the filtered position by ``velocity * lead_s`` so the beam
+    is compared with where the balloon will be when it is evaluated, one
+    control step (plus processing latency on hardware) after the frame was
+    read. A residual beyond ``jump_limit_m`` snaps to the measurement with
+    zero velocity (different balloon / lock change); speed is clamped so a
+    stale estimate cannot throw the aim.
+    """
+
+    alpha: float = 0.5
+    beta: float = 0.15
+    jump_limit_m: float = 0.25
+    max_speed_mps: float = 3.0
+
+    def __post_init__(self) -> None:
+        self.position: np.ndarray | None = None
+        self.velocity = np.zeros(3)
+        self.updates = 0
+
+    @classmethod
+    def from_config(cls, cfg) -> "WorldTracker":
+        return cls(cfg.tracking.alpha, cfg.tracking.beta)
+
+    def reset(self) -> None:
+        self.position = None
+        self.velocity = np.zeros(3)
+        self.updates = 0
+
+    @property
+    def alive(self) -> bool:
+        return self.position is not None
+
+    @property
+    def speed_mps(self) -> float:
+        return float(np.linalg.norm(self.velocity))
+
+    def _clamp_speed(self) -> None:
+        speed = float(np.linalg.norm(self.velocity))
+        if speed > self.max_speed_mps and speed > 0.0:
+            self.velocity = self.velocity * (self.max_speed_mps / speed)
+
+    def update(self, point, dt: float) -> np.ndarray:
+        dt = max(float(dt), 1e-6)
+        measurement = np.asarray(point, dtype=float).reshape(3)
+        if self.position is None:
+            self.position = measurement.copy()
+            self.velocity = np.zeros(3)
+        else:
+            predicted = self.position + self.velocity * dt
+            residual = measurement - predicted
+            if float(np.linalg.norm(residual)) > self.jump_limit_m:
+                self.position = measurement.copy()
+                self.velocity = np.zeros(3)
+            else:
+                self.position = predicted + self.alpha * residual
+                self.velocity = self.velocity + (self.beta * residual) / dt
+                self._clamp_speed()
+        self.updates += 1
+        return self.position.copy()
+
+    def predict(self, lead_s: float) -> np.ndarray | None:
+        if self.position is None:
+            return None
+        return self.position + self.velocity * float(lead_s)
+
+    def adopt(self, other: "WorldTracker") -> None:
+        """Copy another world tracker's state (pop handover from shadow)."""
+        if other is None or other.position is None:
+            self.reset()
+            return
+        self.position = other.position.copy()
+        self.velocity = other.velocity.copy()
+        self.updates = other.updates
+
+
 def select_target(detections, prediction: np.ndarray | None, locked_target=None, max_jump: float = 150.0):
     """Keeps the current balloon while it remains the nearest one.
 

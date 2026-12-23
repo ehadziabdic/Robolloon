@@ -72,6 +72,29 @@ data/runs/                    logs and results (generated)
 python -m pip install -r requirements.txt
 ```
 
+## Predictive aim and motion shaping
+
+A 3D constant-velocity tracker (`track.WorldTracker`) estimates the locked
+balloon's world velocity from the fused point. The aim point is led by
+`gimbal.lead_s` (default 33 ms, one control step): the beam is checked
+against where the balloon will be after the sim step, not where it was when
+the frame was read. This was the shipped default after A/B testing in
+CoppeliaSim (2026-12-22): post-step truth RMS fell 32-47% (fastest
+2.32 to 1.58 deg, normal 0.64 to 0.38, fast 0.79 to 0.42) with identical pop
+frames. Set `lead_s: 0.0` to reproduce the old aim exactly.
+
+An acceleration-limited motion shaper is also implemented
+(`gimbal.accel_deg_s2`, velocity state, position gain, deadband, optional
+jerk limit) but is off by default. At 4000 deg/s^2 it halved the commanded
+acceleration peaks, yet on short handovers it arrives outside the 2 deg
+arming threshold one tick later than the deadbeat step, which resets the
+arming timer and costs a full dwell in pop time. Revisit it at the hardware
+stage, where the tradeoff is servo current measured on a bench clamp rather
+than lost dwell in simulation. Commanded joint rate, acceleration and jerk
+are logged every frame (`cmd_rate_*`, `cmd_accel_*`, `cmd_jerk_*`) together
+with `truth_err_deg`, so the A/B can be rerun from the CSVs alone. CLI
+overrides: `--lead-s`, `--accel-deg-s2`, `--jerk-deg-s3`.
+
 ## Universal detection and Arduino-ready control
 
 Normal RGB camera and 3D depth camera are both supported. Depth is optional:

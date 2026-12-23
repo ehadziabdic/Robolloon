@@ -191,6 +191,64 @@ def metrics_from_rows(rows: list[dict]) -> dict:
                     if np.isfinite(a) and np.isfinite(b)]
     result["range_rms_m"] = float(np.sqrt(np.mean(np.square(range_errors)))) if range_errors else float("nan")
     result["range_n"] = len(range_errors)
+
+    # Gimbal-plan telemetry (additive; absent columns yield NaN metrics).
+    def _mags(yaw_key: str, pitch_key: str) -> list[float]:
+        values = []
+        for row in rows:
+            yaw_v, pitch_v = _f(row, yaw_key), _f(row, pitch_key)
+            if np.isfinite(yaw_v) and np.isfinite(pitch_v):
+                values.append(float(np.hypot(yaw_v, pitch_v)))
+        return values
+
+    def _rms(values) -> float:
+        return float(np.sqrt(np.mean(np.square(values)))) if values else float("nan")
+
+    def _peak(values) -> float:
+        return float(max(values)) if values else float("nan")
+
+    truth_armed = [_f(row, "truth_err_deg") for row in armed
+                   if np.isfinite(_f(row, "truth_err_deg"))]
+    truth_all = [_f(row, "truth_err_deg") for row in rows
+                 if np.isfinite(_f(row, "truth_err_deg"))]
+    truth_values = truth_armed if truth_armed else truth_all
+    result["truth_rms_deg"] = _rms(truth_values)
+    result["truth_p95_deg"] = percentile(truth_values, 95) if truth_values else float("nan")
+    result["truth_n"] = len(truth_values)
+
+    for prefix, key in (("world_speed", "world_speed_mps"), ("true_speed", "true_speed_mps"),
+                        ("lead_offset", "lead_offset_m")):
+        values = [value for value in (_f(row, key) for row in rows) if np.isfinite(value)]
+        result[f"{prefix}_median"] = percentile(values, 50) if values else float("nan")
+        result[f"{prefix}_p95"] = percentile(values, 95) if values else float("nan")
+
+    rate_mags = _mags("cmd_rate_yaw_deg_s", "cmd_rate_pitch_deg_s")
+    accel_mags = _mags("cmd_accel_yaw_deg_s2", "cmd_accel_pitch_deg_s2")
+    jerk_mags = _mags("cmd_jerk_yaw_deg_s3", "cmd_jerk_pitch_deg_s3")
+    result["cmd_rate_peak_deg_s"] = _peak(rate_mags)
+    result["cmd_rate_rms_deg_s"] = _rms(rate_mags)
+    result["cmd_accel_peak_deg_s2"] = _peak(accel_mags)
+    result["cmd_accel_rms_deg_s2"] = _rms(accel_mags)
+    result["cmd_jerk_peak_deg_s3"] = _peak(jerk_mags)
+    result["cmd_jerk_rms_deg_s3"] = _rms(jerk_mags)
+
+    reversals = 0
+    for key in ("cmd_rate_yaw_deg_s", "cmd_rate_pitch_deg_s"):
+        prev_sign = 0
+        for row in rows:
+            value = _f(row, key)
+            if not np.isfinite(value) or abs(value) <= 10.0:
+                continue
+            sign = 1 if value > 0 else -1
+            if prev_sign and sign != prev_sign:
+                reversals += 1
+            prev_sign = sign
+    result["reversal_count"] = reversals
+    times = [_f(row, "t_sim_s") for row in rows if np.isfinite(_f(row, "t_sim_s"))]
+    duration_s = (max(times) - min(times)) if len(times) >= 2 and max(times) > min(times) else 0.0
+    if duration_s <= 0.0:
+        duration_s = len(rows) / 30.0
+    result["reversals_per_s"] = reversals / duration_s if duration_s > 0 else float("nan")
     pops_total = sum(1 for row in rows if _b(row, "popped"))
     result["pop_rate"] = float("nan")  # runner attaches pops/presented
     result["pops_total"] = pops_total

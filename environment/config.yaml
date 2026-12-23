@@ -57,6 +57,20 @@ gimbal:
   pan_limit_deg: 90
   pitch_limit_deg: 45
   max_rate_deg_s: 240
+  # Predictive aim + accel-limited motion (gimbal plan Phases 1-2).
+  # Shipped default (2026-12-22 A/B, CoppeliaSim): lead ON, shaping OFF.
+  # Lead 33 ms cut post-step truth RMS 32-47% (fastest 2.32->1.58 deg,
+  # normal 0.64->0.38, fast 0.79->0.42) with identical pop frames.
+  # Accel shaping at 4000 deg/s^2 halved accel peaks but lost a full
+  # 700 ms arming dwell on short handovers (arrives >2 deg one tick later,
+  # arming timer resets), so it stays opt-in pending a bench current test.
+  # Baseline deadbeat aim is still available: lead_s 0.0 + accel_deg_s2 0.0.
+  lead_s: 0.033          # aim look-ahead seconds, hard cap 0.15
+  accel_deg_s2: 0.0      # joint accel limit deg/s^2; 0 = deadbeat step
+  pos_gain_s: 60.0       # proportional velocity gain 1/s (shaper only; 60 validated)
+  deadband_deg: 0.1      # position-error deadband deg (shaper only)
+  jerk_deg_s3: 0.0       # jerk limit deg/s^3; 0 = disabled
+  joint_ff: false        # world-velocity joint feedforward; A/B made truth worse
 
 detector:
   mode: hsv

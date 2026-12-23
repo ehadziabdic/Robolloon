@@ -1,5 +1,5 @@
 numpy>=2.0
-opencv-python-headless>=4.10
+opencv-python>=4.10  # GUI build: notebooks/03 YOLO debug uses popup windows (imshow)
 PyYAML>=6.0
 pyzmq>=25.0
 coppeliasim-zmqremoteapi-client>=2.0
@@ -10,3 +10,4 @@ ipykernel>=7.0
 nbformat>=5.9
 pandas>=2.2
 matplotlib>=3.8
+ultralytics>=8.4  # YOLO debug notebook (03) only; HSV path does not need it

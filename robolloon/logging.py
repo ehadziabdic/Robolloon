@@ -13,6 +13,14 @@ FIELDS = [
     "hit", "popped", "cmd_yaw", "cmd_pitch", "gt_yaw", "gt_pitch", "gt_box_json",
     "gt_count", "det_match", "range_m", "range_source", "gt_range_m", "spot_u", "spot_v", "spot_err_px", "point_err_deg", "lat_capture_ms", "lat_inference_ms",
     "lat_filter_ms", "lat_command_ms", "lat_slew_ms", "lat_total_ms", "dropped",
+    # Gimbal plan telemetry (additive; old CSVs/parsers unaffected):
+    # truth_err_deg = beam vs true target centre AFTER the sim step;
+    # world/true speeds for filter-lag diagnosis; lead offset; commanded
+    # joint rate/accel/jerk from the controller (command-space proxies).
+    "truth_err_deg", "world_speed_mps", "true_speed_mps", "lead_offset_m",
+    "cmd_rate_yaw_deg_s", "cmd_rate_pitch_deg_s",
+    "cmd_accel_yaw_deg_s2", "cmd_accel_pitch_deg_s2",
+    "cmd_jerk_yaw_deg_s3", "cmd_jerk_pitch_deg_s3",
 ]
 
 

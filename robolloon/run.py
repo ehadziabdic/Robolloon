@@ -74,6 +74,24 @@ def _match_box(boxes: list[dict], detection) -> dict | None:
     return best
 
 
+def _joint_rate(point, velocity, geo) -> np.ndarray:
+    """Joint-rate feedforward for a world velocity, by finite-difference IK.
+
+    q(point + v*eps) - q(point), divided by eps. Small eps keeps this a local
+    Jacobian; joint clamping keeps it sane near the limits.
+    """
+    velocity = np.asarray(velocity, dtype=float)
+    if float(np.linalg.norm(velocity)) < 1e-9 or point is None:
+        return np.zeros(2)
+    eps_s = 0.05
+    point = np.asarray(point, dtype=float)
+    q0, _ = kin.clamp_joints(kin.inverse(point, geo), geo)
+    q1, _ = kin.clamp_joints(kin.inverse(point + velocity * eps_s, geo), geo)
+    diff = q1 - q0
+    diff[0] = (diff[0] + np.pi) % (2.0 * np.pi) - np.pi
+    return diff / eps_s
+
+
 def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
              geo: kin.Geometry, cfg, frames: int, dt: float, views: list[str],
              primary: str, detector, logger=None, scene_id: int = 0,
@@ -102,6 +120,17 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
     # hands over instantly and the aim traverses at max slew to a target
     # that is already internally locked — no search, no re-acquire delay.
     next_tracker = track.Tracker.from_config(cfg)
+    # World-space trackers for predictive aim (gimbal plan Phase 1). The main
+    # one follows the locked balloon's fused point; the shadow follows the
+    # runner-up so a pop handover carries a velocity estimate too. The aim
+    # point is fused.point + velocity * lead_s: at lead_s = 0 that is the raw
+    # fused point, so the off path stays bit-identical to the old loop.
+    world_tracker = track.WorldTracker.from_config(cfg)
+    next_world_tracker = track.WorldTracker.from_config(cfg)
+    lead_s = float(getattr(cfg.gimbal, "lead_s", 0.0))
+    shaped = float(getattr(cfg.gimbal, "accel_deg_s2", 0.0)) > 0.0
+    joint_ff = bool(getattr(cfg.gimbal, "joint_ff", False))
+    prev_true_centres: dict[int, np.ndarray] = {}
     # Sticky identity whenever a TCP view participates (primary or fusion
     # partner). Fairness: identity is anchored in world space from the
     # primary detections only; fixed-only setups (A, B, D) never engage it.
@@ -191,15 +220,30 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                 rig, geo, controller.q, cfg, cfg.sim.balloon_radius,
             )
 
+        world_speed = float("nan")
+        lead_offset = 0.0
+        joint_rate = None
         if fused is not None:
             tracker.update(chosen.u, chosen.v, dt)
-            target_point = fused.point
+            world_tracker.update(fused.point, dt)
+            world_speed = world_tracker.speed_mps
+            # Lead: aim where the balloon will be lead_s from now. The same
+            # led point feeds IK and the pointing gate below, so the arming
+            # check compares the beam with the balloon's future position.
+            lead_offset = float(np.linalg.norm(world_tracker.velocity) * lead_s)
+            target_point = np.asarray(fused.point, dtype=float) + world_tracker.velocity * lead_s
+            if shaped and joint_ff and world_tracker.alive:
+                joint_rate = _joint_rate(fused.point, world_tracker.velocity, geo)
         elif tracker.alive:
             # Coast on the prediction while the tracker is alive (any state).
             # A far nearest detection was rejected above as a different
             # balloon; aiming at the prediction keeps error finite and the
             # arming timer alive until the balloon reappears or coast ends.
             tracker.miss(dt)
+            if not tracker.alive:
+                world_tracker.reset()
+            # Coast aims at its own pixel prediction; do not double-lead it.
+            world_speed = world_tracker.speed_mps if world_tracker.alive else float("nan")
             target_point = None
             if tracker.position is not None:
                 pred_ray = rig.ray(active_primary, float(tracker.position[0]), float(tracker.position[1]),
@@ -216,6 +260,7 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                     )
         else:
             target_point = None
+            world_tracker.reset()
 
         # Precompute the next balloon while locked on the current one: fuse
         # every other primary detection (existing observations, no extra
@@ -250,8 +295,13 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                     next_fused = cand_fused
         if next_det is not None:
             next_tracker.update(next_det.u, next_det.v, dt)
+            if next_fused is not None:
+                next_world_tracker.update(next_fused.point, dt)
+            else:
+                next_world_tracker.reset()
         else:
             next_tracker.miss(dt)
+            next_world_tracker.reset()
 
         chosen_box = {
             "id": 0,
@@ -296,17 +346,18 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             aim_distance = float(np.linalg.norm(
                 fused.point - rig.pose(active_primary, np.asarray(gimbal_device.state()), geo)[:3, 3]
             )) if fused is not None else 2.0
-            controller.aim(target_point, dt, pixel_rate=pixel_rate, distance=aim_distance)
+            controller.aim(target_point, dt, pixel_rate=pixel_rate, distance=aim_distance,
+                           joint_rate=joint_rate)
             scan_timer = 0.0
         elif camera_kind == "tcp":
             if scan_timer <= 0.0 or scan_timer >= 1.2:
                 controller.move_to(*scanner.next(), dt=dt)
                 scan_timer = 0.0
             else:
-                controller.hold()
+                controller.hold(dt)
             scan_timer += dt
         else:
-            controller.hold()
+            controller.hold(dt)
         t3 = time.perf_counter()
 
         step = getattr(gimbal_device, "step", None)
@@ -394,9 +445,12 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
                     tracker.velocity = next_tracker.velocity.copy()
                     tracker.coast = 0
                     tracker.updates = next_tracker.updates
+                    world_tracker.adopt(next_world_tracker)
                 elif lock_id is not None:
                     lock_id.release()
                     tracker.reset()
+                    world_tracker.reset()
+                    next_world_tracker.reset()
         else:
             pop_tracker.reset()
         t5 = time.perf_counter()
@@ -411,6 +465,35 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             float(np.linalg.norm(target_box["center"] - camera_origin))
             if target_box is not None else float("nan")
         )
+
+        # Telemetry: true target speed (finite difference of ground-truth
+        # centres) and post-step truth error (beam vs true centre AFTER the
+        # device step advanced the scene). pointing_deg above compares the
+        # beam with the (possibly led) aim point; truth_err_deg is the honest
+        # metric the A/B gates use.
+        truth_err = float("nan")
+        true_speed = float("nan")
+        if target_box is not None and target_box.get("center") is not None:
+            centre_now = np.asarray(target_box["center"], dtype=float)
+            bid = int(target_box["id"])
+            previous_centre = prev_true_centres.get(bid)
+            if previous_centre is not None:
+                true_speed = float(np.linalg.norm(centre_now - previous_centre)) / dt
+            prev_true_centres[bid] = centre_now.copy()
+            centre_after = centre_now
+            try:
+                boxes_after = (
+                    hit_source.boxes(active_primary)
+                    if hit_source is not None and hasattr(hit_source, "boxes")
+                    else []
+                )
+                for box_after in boxes_after or []:
+                    if int(box_after.get("id", -1)) == bid and box_after.get("center") is not None:
+                        centre_after = np.asarray(box_after["center"], dtype=float)
+                        break
+            except Exception:
+                pass
+            truth_err = laser.pointing_error_deg(centre_after, q_achieved, geo)
 
         row = {
             "frame_idx": frame_idx,
@@ -448,6 +531,16 @@ def run_loop(source, gimbal_device, alert, rig: cameras.CameraRig,
             "lat_slew_ms": (t5 - t4) * 1e3,
             "lat_total_ms": (t5 - t0) * 1e3,
             "dropped": dropped,
+            "truth_err_deg": float(truth_err),
+            "world_speed_mps": float(world_speed),
+            "true_speed_mps": float(true_speed),
+            "lead_offset_m": float(lead_offset),
+            "cmd_rate_yaw_deg_s": float(np.rad2deg(controller.last_rate[0])),
+            "cmd_rate_pitch_deg_s": float(np.rad2deg(controller.last_rate[1])),
+            "cmd_accel_yaw_deg_s2": float(np.rad2deg(controller.last_accel[0])),
+            "cmd_accel_pitch_deg_s2": float(np.rad2deg(controller.last_accel[1])),
+            "cmd_jerk_yaw_deg_s3": float(np.rad2deg(controller.last_jerk[0])),
+            "cmd_jerk_pitch_deg_s3": float(np.rad2deg(controller.last_jerk[1])),
         }
         rows.append(row)
         if logger is not None:
@@ -629,12 +722,36 @@ def parse_args(argv=None):
                         help="start CoppeliaSim automatically; default expects it already open")
     parser.add_argument("--port", default=None, help="hardware serial port, for example COM5")
     parser.add_argument("--camera", type=int, default=0, help="hardware webcam index")
+    parser.add_argument("--lead-s", type=float, default=None,
+                        help="predictive-aim look-ahead seconds (0..0.15); default from config")
+    parser.add_argument("--accel-deg-s2", type=float, default=None,
+                        help="joint accel limit deg/s^2 (0 = baseline deadbeat); default from config")
+    parser.add_argument("--jerk-deg-s3", type=float, default=None,
+                        help="jerk limit deg/s^3 (0 = disabled); default from config")
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
     cfg = config.load(args.config)
+    gimbal_overrides = {}
+    if args.lead_s is not None:
+        gimbal_overrides["lead_s"] = float(args.lead_s)
+    if args.accel_deg_s2 is not None:
+        gimbal_overrides["accel_deg_s2"] = float(args.accel_deg_s2)
+    if args.jerk_deg_s3 is not None:
+        gimbal_overrides["jerk_deg_s3"] = float(args.jerk_deg_s3)
+    if gimbal_overrides:
+        import dataclasses as _dataclasses
+
+        import robolloon.config as _config_module
+
+        probe = dict(cfg.to_dict())
+        probe["gimbal"].update(gimbal_overrides)
+        _config_module.validate(probe)
+        cfg = _dataclasses.replace(
+            cfg, gimbal=_dataclasses.replace(cfg.gimbal, **gimbal_overrides)
+        )
     views = [name.strip() for name in args.views.split(",")] if args.views else [args.view]
     primary = args.primary or views[0]
     fusion_mode = args.fusion or cfg.fusion.mode
